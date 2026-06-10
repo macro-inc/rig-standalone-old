@@ -624,6 +624,27 @@ impl ResponsesToolDefinition {
         }
     }
 
+    /// Creates a function tool definition with strict mode disabled.
+    ///
+    /// Unlike [`Self::function`], the schema is sent to the API verbatim —
+    /// no `additionalProperties: false` injection and no forcing of optional
+    /// properties into `required` — and `strict` is omitted, so the model's
+    /// tool calls are best-effort rather than grammar-constrained.
+    pub fn function_non_strict(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        parameters: serde_json::Value,
+    ) -> Self {
+        Self {
+            kind: "function".to_string(),
+            name: name.into(),
+            parameters,
+            strict: false,
+            description: description.into(),
+            config: Map::new(),
+        }
+    }
+
     /// Creates a hosted tool definition for an arbitrary hosted tool type.
     pub fn hosted(kind: impl Into<String>) -> Self {
         Self {
@@ -980,6 +1001,16 @@ pub struct GenericResponsesCompletionModel<Ext = super::OpenAIResponsesExt, H = 
     pub model: String,
     /// Model-level default tools that are always added to outgoing requests.
     pub tools: Vec<ResponsesToolDefinition>,
+    /// Whether function tools converted from [`crate::completion::ToolDefinition`]
+    /// use strict mode (default: `true`).
+    ///
+    /// When `true`, tool schemas are sanitized to OpenAI's strict subset
+    /// (`additionalProperties: false` added, every property forced into
+    /// `required`) and `strict: true` is set on each function definition.
+    /// When `false`, schemas are sent verbatim with strict mode off, so
+    /// optional parameters keep their original semantics. Disable via
+    /// [`Self::with_non_strict_tools`].
+    pub strict_tools: bool,
 }
 
 /// The completion model struct for OpenAI's Responses API.
@@ -1001,6 +1032,7 @@ where
             client,
             model: model.into(),
             tools: Vec::new(),
+            strict_tools: true,
         }
     }
 
@@ -1009,7 +1041,20 @@ where
             client,
             model: model.to_string(),
             tools: Vec::new(),
+            strict_tools: true,
         }
+    }
+
+    /// Disable strict mode for function tools converted from
+    /// [`crate::completion::ToolDefinition`].
+    ///
+    /// Tool schemas are sent to the API verbatim (no strict-subset
+    /// sanitization) with strict mode off, matching the non-strict behavior
+    /// of the Chat Completions API path. Tools added via [`Self::with_tool`]
+    /// and provider-native tools in `additional_params` are not affected.
+    pub fn with_non_strict_tools(mut self) -> Self {
+        self.strict_tools = false;
+        self
     }
 
     /// Adds a default tool to all requests from this model.
@@ -1031,9 +1076,30 @@ where
     /// Attempt to create a completion request from [`crate::completion::CompletionRequest`].
     pub(crate) fn create_completion_request(
         &self,
-        completion_request: crate::completion::CompletionRequest,
+        mut completion_request: crate::completion::CompletionRequest,
     ) -> Result<CompletionRequest, CompletionError> {
+        // With strict tools disabled, convert the core tool definitions
+        // verbatim before `try_from` runs, since its `From` conversion
+        // hardcodes strict mode and irreversibly sanitizes the schemas.
+        let non_strict_tools: Vec<ResponsesToolDefinition> = if self.strict_tools {
+            Vec::new()
+        } else {
+            std::mem::take(&mut completion_request.tools)
+                .into_iter()
+                .map(|tool| {
+                    ResponsesToolDefinition::function_non_strict(
+                        tool.name,
+                        tool.description,
+                        tool.parameters,
+                    )
+                })
+                .collect()
+        };
+
         let mut req = CompletionRequest::try_from((self.model.clone(), completion_request))?;
+        // Keep the original ordering: core tools, then `additional_params`
+        // tools (already in `req.tools`), then model-level default tools.
+        req.tools.splice(0..0, non_strict_tools);
         req.tools.extend(self.tools.clone());
 
         Ok(req)
@@ -2015,6 +2081,70 @@ mod tests {
     use super::*;
     use crate::message;
     use serde_json::json;
+
+    fn weather_tool_request() -> crate::completion::CompletionRequest {
+        crate::completion::CompletionRequest {
+            model: None,
+            preamble: None,
+            chat_history: crate::OneOrMany::one(message::Message::user("what's the weather?")),
+            documents: Vec::new(),
+            tools: vec![crate::completion::ToolDefinition {
+                name: "get_weather".to_string(),
+                description: "Get the weather".to_string(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "location": {"type": "string"},
+                        "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}
+                    },
+                    "required": ["location"]
+                }),
+            }],
+            temperature: None,
+            max_tokens: None,
+            tool_choice: None,
+            additional_params: None,
+            output_schema: None,
+        }
+    }
+
+    #[test]
+    fn strict_tools_default_sanitizes_schema() {
+        let client = crate::providers::openai::Client::new("dummy-key").expect("client");
+        let model = ResponsesCompletionModel::new(client, "gpt-5.4");
+
+        let req = model
+            .create_completion_request(weather_tool_request())
+            .expect("request should convert");
+
+        let tool = &req.tools[0];
+        assert!(tool.strict);
+        assert_eq!(tool.parameters["additionalProperties"], json!(false));
+        // Strict sanitization forces every property into `required`.
+        assert_eq!(tool.parameters["required"], json!(["location", "unit"]));
+    }
+
+    #[test]
+    fn non_strict_tools_sends_schema_verbatim() {
+        let client = crate::providers::openai::Client::new("dummy-key").expect("client");
+        let model = ResponsesCompletionModel::new(client, "gpt-5.4").with_non_strict_tools();
+
+        let req = model
+            .create_completion_request(weather_tool_request())
+            .expect("request should convert");
+
+        let tool = &req.tools[0];
+        assert_eq!(tool.kind, "function");
+        assert_eq!(tool.name, "get_weather");
+        assert!(!tool.strict);
+        // Schema is untouched: optional `unit` stays optional and no
+        // `additionalProperties` is injected.
+        assert_eq!(tool.parameters["required"], json!(["location"]));
+        assert!(tool.parameters.get("additionalProperties").is_none());
+        // `strict: false` is omitted from the wire format entirely.
+        let serialized = serde_json::to_value(tool).expect("tool should serialize");
+        assert!(serialized.get("strict").is_none());
+    }
 
     fn response_with_service_tier(service_tier: &str) -> Value {
         json!({
