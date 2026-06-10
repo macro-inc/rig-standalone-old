@@ -442,26 +442,23 @@ impl TryFrom<crate::completion::Message> for Vec<InputItem> {
                 let mut reasoning_items = Vec::new();
                 let mut other_items = Vec::new();
                 let content = content.into_iter().collect::<Vec<_>>();
-                let has_unreplayable_reasoning = content.iter().any(|assistant_content| {
-                    matches!(
-                        assistant_content,
-                        crate::message::AssistantContent::Reasoning(reasoning)
-                            if reasoning.id.is_none()
-                    )
-                });
-                let cannot_replay_as_provider_output = id.is_none() || has_unreplayable_reasoning;
-
                 for assistant_content in content {
                     match assistant_content {
                         crate::message::AssistantContent::Text(Text { text, .. }) => {
                             if text.is_empty() {
                                 continue;
                             }
-                            let text = if cannot_replay_as_provider_output {
-                                AssistantContent::InputText { text }
-                            } else {
-                                AssistantContent::OutputText(Text::new(text))
-                            };
+                            // Local patch: always replay assistant text as
+                            // `output_text`. The real OpenAI Responses API
+                            // rejects `input_text` on assistant items
+                            // ("Supported values are: 'output_text' and
+                            // 'refusal'"); the upstream `input_text` fallback
+                            // for id-less messages (#1864) targets mistral.rs,
+                            // an OpenAI-compatible server. Id-less assistant
+                            // text (e.g. history rebuilt from storage) replays
+                            // fine as `output_text` since the empty `id` is
+                            // omitted from serialization.
+                            let text = AssistantContent::OutputText(Text::new(text));
                             other_items.push(InputItem {
                                 role: Some(Role::Assistant),
                                 input: InputContent::Message(Message::Assistant {
@@ -1980,19 +1977,9 @@ impl TryFrom<message::Message> for Vec<Message> {
                 }
             }
             message::Message::Assistant { content, id } => {
-                let cannot_replay_without_provider_id = id.is_none();
                 let assistant_message_id = id.unwrap_or_default();
                 let mut messages = Vec::new();
                 let content = content.into_iter().collect::<Vec<_>>();
-                let has_unreplayable_reasoning = content.iter().any(|assistant_content| {
-                    matches!(
-                        assistant_content,
-                        crate::message::AssistantContent::Reasoning(reasoning)
-                            if reasoning.id.is_none()
-                    )
-                });
-                let cannot_replay_as_provider_output =
-                    cannot_replay_without_provider_id || has_unreplayable_reasoning;
 
                 for assistant_content in content {
                     match assistant_content {
@@ -2000,11 +1987,10 @@ impl TryFrom<message::Message> for Vec<Message> {
                             if text.is_empty() {
                                 continue;
                             }
-                            let text = if cannot_replay_as_provider_output {
-                                AssistantContent::InputText { text }
-                            } else {
-                                AssistantContent::OutputText(Text::new(text))
-                            };
+                            // Local patch: always `output_text` — see the
+                            // matching comment in the `Vec<InputItem>`
+                            // conversion above.
+                            let text = AssistantContent::OutputText(Text::new(text));
                             messages.push(Message::Assistant {
                                 id: assistant_message_id.clone(),
                                 status: ToolStatus::Completed,
@@ -2106,6 +2092,25 @@ mod tests {
             additional_params: None,
             output_schema: None,
         }
+    }
+
+    #[test]
+    fn idless_assistant_text_replays_as_output_text() {
+        // History rebuilt from storage has no provider message id. The real
+        // OpenAI Responses API only accepts `output_text`/`refusal` content
+        // on assistant items, and the empty `id` must not be serialized.
+        let items: Vec<InputItem> = crate::completion::Message::Assistant {
+            id: None,
+            content: crate::OneOrMany::one(crate::message::AssistantContent::text("hello")),
+        }
+        .try_into()
+        .expect("assistant message should convert");
+
+        let serialized = serde_json::to_value(&items).expect("items should serialize");
+        assert_eq!(serialized[0]["role"], json!("assistant"));
+        assert_eq!(serialized[0]["content"][0]["type"], json!("output_text"));
+        assert_eq!(serialized[0]["content"][0]["text"], json!("hello"));
+        assert!(serialized[0].get("id").is_none());
     }
 
     #[test]
@@ -2491,12 +2496,12 @@ mod tests {
         };
         assert!(matches!(
             content.first_ref(),
-            AssistantContentType::Text(AssistantContent::InputText { text }) if text == "final answer"
+            AssistantContentType::Text(AssistantContent::OutputText(Text { text, .. })) if text == "final answer"
         ));
     }
 
     #[test]
-    fn completion_history_idless_reasoning_plus_text_preserves_text_input_item() {
+    fn completion_history_idless_reasoning_plus_text_preserves_text_output_item() {
         let assistant = completion::Message::Assistant {
             id: Some("msg_123".to_string()),
             content: OneOrMany::many(vec![
@@ -2516,7 +2521,7 @@ mod tests {
         };
         assert!(matches!(
             content.first_ref(),
-            AssistantContentType::Text(AssistantContent::InputText { text }) if text == "final answer"
+            AssistantContentType::Text(AssistantContent::OutputText(Text { text, .. })) if text == "final answer"
         ));
     }
 
@@ -2541,7 +2546,7 @@ mod tests {
     }
 
     #[test]
-    fn idless_completion_assistant_text_replays_as_input_text() {
+    fn idless_completion_assistant_text_replays_as_output_text() {
         let assistant = completion::Message::Assistant {
             id: None,
             content: OneOrMany::one(message::AssistantContent::Text(Text::new("final answer"))),
@@ -2559,17 +2564,17 @@ mod tests {
         assert!(id.is_empty());
         assert!(matches!(
             content.first_ref(),
-            AssistantContentType::Text(AssistantContent::InputText { text }) if text == "final answer"
+            AssistantContentType::Text(AssistantContent::OutputText(Text { text, .. })) if text == "final answer"
         ));
 
         let serialized =
             serde_json::to_value(&converted[0]).expect("input item should serialize to JSON");
-        assert_eq!(serialized["content"][0]["type"], json!("input_text"));
+        assert_eq!(serialized["content"][0]["type"], json!("output_text"));
         assert!(serialized.get("id").is_none());
     }
 
     #[test]
-    fn idless_message_assistant_text_replays_as_input_text() {
+    fn idless_message_assistant_text_replays_as_output_text() {
         let assistant = message::Message::Assistant {
             id: None,
             content: OneOrMany::one(message::AssistantContent::Text(Text::new("final answer"))),
@@ -2585,12 +2590,12 @@ mod tests {
         assert!(id.is_empty());
         assert!(matches!(
             content.first_ref(),
-            AssistantContentType::Text(AssistantContent::InputText { text }) if text == "final answer"
+            AssistantContentType::Text(AssistantContent::OutputText(Text { text, .. })) if text == "final answer"
         ));
 
         let serialized = serde_json::to_value(&converted[0])
             .expect("assistant message should serialize to JSON");
-        assert_eq!(serialized["content"][0]["type"], json!("input_text"));
+        assert_eq!(serialized["content"][0]["type"], json!("output_text"));
         assert!(serialized.get("id").is_none());
     }
 
@@ -2713,7 +2718,7 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(assistant_items.len(), 1);
-        assert_eq!(assistant_items[0]["content"][0]["type"], "input_text");
+        assert_eq!(assistant_items[0]["content"][0]["type"], "output_text");
         assert_eq!(assistant_items[0]["content"][0]["text"], "final answer");
     }
 
